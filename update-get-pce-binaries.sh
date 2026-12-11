@@ -1,98 +1,129 @@
 #!/bin/bash
 # update-get-pce-binaries.sh
-# This script dynamically generates a get-pce-binaries.sh script that downloads
-# the latest Illumio PCE, UI, compatibility, and VEN packages based on available versions.
+#
+# Generates get-pce-binaries.sh -- a script with an if/elif chain keyed on
+# $pce_version that downloads the matching PCE rpm, UI rpm, compatibility matrix,
+# and VEN bundles for the chosen version.
+#
+# Caller contract (exported by the Jenkins job -- unchanged):
+#   repo                 Artifactory host/path listing PCE major.minor dirs
+#   repo_compatibility   Artifactory host/path listing compatibility-matrix builds
+#   target_script        output path for the generated get-pce-binaries.sh
+#
+# VEN selection rule: for each PCE patch, emit one bundle per release line from
+# the PCE's own major down to VEN_MAJORS_BACK majors behind, choosing the newest
+# bundle whose version is <= the PCE patch. BOTH bounds are checked against the
+# bundle's ACTUAL version (not the directory it sits in) -- an older bundle can
+# live inside a newer GA dir, so bounding on the directory alone used to let
+# bundles more than VEN_MAJORS_BACK majors behind slip through.
 
-# Create or overwrite the target script with a shebang and initial setup
-# Write to tmp script
+VEN_MAJORS_BACK=3
+
+# Fetch a directory listing and emit regex matches, one per line.
+scrape() { curl -s "$1" | grep -oP "$2"; }
+
+# major portion of a dotted version ("26.2" -> 26, "23.2.10" -> 23), base-10.
+major_of() { echo "$((10#${1%%.*}))"; }
+
+# True when version $1 <= version $2 (version-sorted).
+version_le() { [[ "$(printf '%s\n%s' "$1" "$2" | sort -V | head -n1)" == "$1" ]]; }
+
+# ---------------------------------------------------------------------------
+# Start the generated script (shebang + working dir) in a temp file.
+# ---------------------------------------------------------------------------
 temp_target_script=${target_script/.sh/.tmp}
+# Guard the rare case where target_script has no ".sh" (then the substitution is
+# a no-op and temp would equal target); keep them distinct.
+[[ "$temp_target_script" == "$target_script" ]] && temp_target_script="${target_script}.tmp"
+
 cat <<EOF > "$temp_target_script"
 #!/bin/bash
 # get-pce-binaries.sh
 cd /tmp
 EOF
 
-# Fetch the latest available compatibility matrix
-latest_compat_build=$(curl -s "https://$repo_compatibility/" | grep -oP 'href="\K[0-9]+(?=/")' | sort -nr | head -n1)
+# ---------------------------------------------------------------------------
+# Latest compatibility matrix (highest build dir -> newest matrix file).
+# ---------------------------------------------------------------------------
+latest_compat_build=$(scrape "https://$repo_compatibility/" 'href="\K[0-9]+(?=/")' | sort -nr | head -n1)
 if [[ -n "$latest_compat_build" ]]; then
-    compat_file=$(curl -s "https://$repo_compatibility/$latest_compat_build/" | grep -oP 'illumio-release-compatibility-[0-9]+-[0-9]+\.tar\.bz2' | sort -V | tail -n1)
+    compat_file=$(scrape "https://$repo_compatibility/$latest_compat_build/" \
+        'illumio-release-compatibility-[0-9]+-[0-9]+\.tar\.bz2' | sort -V | tail -n1)
     if [[ -n "$compat_file" ]]; then
         compat_url="https://$repo_compatibility/$latest_compat_build/$compat_file"
-        echo "$compat_url"
+        echo "Compatibility matrix: $compat_url" >&2
     fi
 fi
 
-# Get a sorted list of all available major.minor version directories
-major_minor_list=$(curl -s "https://$repo/" | grep -oP 'href="\K[0-9]+\.[0-9]+(?=/")' | sort --version-sort --unique)
+# ---------------------------------------------------------------------------
+# Walk every PCE major.minor -> patch and write a download block per patch.
+# ---------------------------------------------------------------------------
+major_minor_list=$(scrape "https://$repo/" 'href="\K[0-9]+\.[0-9]+(?=/")' | sort --version-sort --unique)
 
-# Flag to help format the if/elif block in the output script
 first_if_statement=true
 
-# Loop through each major.minor version
 for major_minor_version in $major_minor_list; do
+    pce_major=$(major_of "$major_minor_version")
+    minimum_ven_major=$((pce_major - VEN_MAJORS_BACK))
+
     ga_url="https://$repo/$major_minor_version/GA%20Releases/"
-    
-    # Get all available patch versions for this major.minor
-    patch_list=$(curl -s "$ga_url" | grep -oP 'href="\K[0-9]+\.[0-9]+\.[0-9]+(?=/")' | sort --version-sort --unique)
+    patch_list=$(scrape "$ga_url" 'href="\K[0-9]+\.[0-9]+\.[0-9]+(?=/")' | sort --version-sort --unique)
 
     for patch in $patch_list; do
-        echo "Processing version $patch..."
+        echo "Processing version $patch..." >&2
 
-        # Construct package URLs
+        # Latest PCE + UI rpm for this patch.
         pkgs_url="https://$repo/$major_minor_version/GA%20Releases/$patch/pce/pkgs/"
-        
-        # Fetch the latest PCE and UI packages
-        pce_pkg=$(curl -s "$pkgs_url" | grep -oP 'illumio-pce-[0-9]+\.[0-9]+\.[0-9]+-[0-9]+\.el9\.x86_64\.rpm' | sort --version-sort | tail --lines=1)
-        ui_pkg=$(curl -s "${pkgs_url}UI/" | grep -oP 'illumio-pce-ui-[0-9]+\.[0-9]+\.[0-9]+\.UI[0-9]-[0-9]+\.x86_64\.rpm' | sort --version-sort | tail --lines=1)
+        pce_pkg=$(scrape "$pkgs_url" 'illumio-pce-[0-9]+\.[0-9]+\.[0-9]+-[0-9]+\.el9\.x86_64\.rpm' | sort --version-sort | tail -n1)
+        ui_pkg=$(scrape "${pkgs_url}UI/" 'illumio-pce-ui-[0-9]+\.[0-9]+\.[0-9]+\.UI[0-9]-[0-9]+\.x86_64\.rpm' | sort --version-sort | tail -n1)
 
-        # Skip if either the PCE or UI package is missing
         if [[ -z "$pce_pkg" || -z "$ui_pkg" ]]; then
-            echo "Skipping - missing PCE or UI package"
+            echo "Skipping $patch - missing PCE or UI package" >&2
             continue
         fi
 
-        # Look for matching VEN bundles from current or up to 3 major versions behind
+        # Collect one VEN bundle per release line from this PCE's major down to
+        # VEN_MAJORS_BACK majors behind: newest bundle that is <= the PCE patch
+        # and not more than VEN_MAJORS_BACK majors behind (checked on the bundle's
+        # real version, so an old bundle in a newer dir is still rejected).
         ven_bundles=()
-        current_major=${major_minor_version%%.*}
-        current_minor=${major_minor_version##*.}
-        current_major_int=$((10#$current_major))
-        current_minor_int=$((10#$current_minor))
-        minimum_major=$((current_major_int - 3))
+        for ven_line in $major_minor_list; do
+            ven_line_major=$(major_of "$ven_line")
+            # Original directory window (kept as a cheap pre-filter): the release
+            # line must be within VEN_MAJORS_BACK majors AND <= this PCE's
+            # major.minor. The real fix below is the bundle-version lower bound.
+            (( ven_line_major >= minimum_ven_major )) || continue
+            version_le "$ven_line" "$major_minor_version" || continue
 
-        for nested_major_minor_version in $major_minor_list; do
-            nested_major=${nested_major_minor_version%%.*}
-            nested_minor=${nested_major_minor_version##*.}
-            nested_major_int=$((10#$nested_major))
-            nested_minor_int=$((10#$nested_minor))
+            ven_line_url="$repo/$ven_line/GA%20Releases/"
+            # Newest patch first so the first acceptable bundle we find is the newest.
+            ven_patch_list=$(scrape "$ven_line_url" 'href="\K[0-9]+\.[0-9]+\.[0-9]+(?=/")' \
+                | sort --version-sort --unique --reverse)
 
-            # Check if nested version is within range (same or up to 3 major versions behind)
-            if (( nested_major_int >= minimum_major )); then
-                if (( nested_major_int < current_major_int )) || { (( nested_major_int == current_major_int )) && (( nested_minor_int <= current_minor_int )); }; then
-                    ven_path="$repo/$nested_major_minor_version/GA%20Releases/"
-                    nested_patch_list=$(curl -s "$ven_path" | grep -oP 'href="\K[0-9]+\.[0-9]+\.[0-9]+(?=/")' | sort --version-sort --unique --reverse)
-                    
-                    for nested_patch in $nested_patch_list; do
-                        ven_url="$ven_path$nested_patch/ven/bundle/"
-                        file=$(curl -s "https://$ven_url" | grep -oP 'illumio-ven-bundle-[0-9]+\.[0-9]+\.[0-9]+-[0-9]+\.tar\.bz2' | sort --unique | head -n1)
-                        
-                        if [[ -n "$file" ]]; then
-                            ven_patch=$(echo "$file" | grep -oP '[0-9]+\.[0-9]+\.[0-9]+')
-                            # Check that VEN version is <= current PCE patch
-                            if [[ "$(printf "%s\n%s" "$patch" "$ven_patch" | sort -V | head -n1)" == "$ven_patch" ]]; then
-                                full_url="https://$ven_url$file"
-                                ven_bundles+=("$full_url")
-                                break
-                            fi
-                        fi
-                    done
+            for ven_patch_dir in $ven_patch_list; do
+                ven_url="$ven_line_url$ven_patch_dir/ven/bundle/"
+                file=$(scrape "https://$ven_url" 'illumio-ven-bundle-[0-9]+\.[0-9]+\.[0-9]+-[0-9]+\.tar\.bz2' \
+                    | sort -V | tail -n1)
+                [[ -n "$file" ]] || continue
+
+                ven_patch=$(echo "$file" | grep -oP '[0-9]+\.[0-9]+\.[0-9]+')
+                ven_major=$(major_of "$ven_patch")
+
+                # Too new (bundle > PCE patch): keep scanning older patch dirs.
+                version_le "$ven_patch" "$patch" || continue
+                # Within upper bound: accept only if also within VEN_MAJORS_BACK.
+                # If it is too old, every older patch here is too old too -> stop.
+                if (( ven_major >= minimum_ven_major )); then
+                    ven_bundles+=("https://$ven_url$file")
                 fi
-            fi
+                break
+            done
         done
 
-        # Output sorted list of VEN bundle URLs
-        printf "%s\n" "${ven_bundles[@]}" | sort --unique
+        # Report the selected bundles (progress only).
+        printf '%s\n' "${ven_bundles[@]}" | sort --unique >&2
 
-        # Write the conditional download block into the target script
+        # if/elif guard for this patch.
         if $first_if_statement; then
             echo "if [[ \$pce_version == \"$patch\" ]]; then" >> "$temp_target_script"
             first_if_statement=false
@@ -100,25 +131,27 @@ for major_minor_version in $major_minor_list; do
             echo "elif [[ \$pce_version == \"$patch\" ]]; then" >> "$temp_target_script"
         fi
 
+        # Download block: PCE rpm, UI rpm, compatibility matrix.
         cat <<EOF >> "$temp_target_script"
   [ -f $pce_pkg ] || curl --remote-name https://$repo/$major_minor_version/GA%20Releases/$patch/pce/pkgs/$pce_pkg
   [ -f $ui_pkg ] || curl --remote-name https://$repo/$major_minor_version/GA%20Releases/$patch/pce/pkgs/UI/$ui_pkg
   [ -f $compat_file ] || curl --silent --remote-name $compat_url &
 EOF
 
+        # ... then each VEN bundle (backgrounded).
         for bundle in "${ven_bundles[@]}"; do
-            echo "  [ -f $(basename $bundle) ] || curl --silent --remote-name ${bundle} &" >> "$temp_target_script"
+            echo "  [ -f $(basename "$bundle") ] || curl --silent --remote-name ${bundle} &" >> "$temp_target_script"
         done
     done
 done
 
-# Close the final if-block and return to home directory
+# Close the final if-block and return home.
 cat <<EOF >> "$temp_target_script"
 fi
 cd
 EOF
 
-# Make the generated script executable
+# Publish the generated script.
 cp "$temp_target_script" "$target_script"
 chmod +x "$target_script"
-echo "Done updating $target_script"
+echo "Done updating $target_script" >&2
